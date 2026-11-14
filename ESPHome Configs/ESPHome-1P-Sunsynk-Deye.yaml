@@ -1,5 +1,7 @@
 substitutions:
-  settings_skipped_updates: "30"
+  controls_interval: "13s" 
+  counters_interval: "61s"         # OPT: energy counters, temperatures, overall state, BMS limits
+  static_interval: "307s"  
   devicename: "inverter"
   device_description: "Inverter RS485 Logger"
   friendly_name: "SunSynk"
@@ -24,6 +26,16 @@ substitutions:
 esphome:
   name: $devicename
   comment: '${device_description}'
+  on_boot:
+    - priority: -100
+      then:
+        # OPT: read the slow groups shortly after boot instead of waiting a full interval
+        - delay: 15s
+        - lambda: id(inverter_counters)->update();
+        - delay: 8s
+        - lambda: id(inverter_controls)->update();
+        - delay: 8s
+        - lambda: id(inverter_static)->update();
   
 esp32:
   board: nodemcu-32s
@@ -34,6 +46,7 @@ esp32:
 web_server:
   port: 80
   auth:
+    type: digest 
     username: !secret web_server_username
     password: !secret web_server_password
   version: 2
@@ -44,6 +57,7 @@ web_server:
 # Enable logging
 logger:
   baud_rate: 0
+  level: INFO 
 
 # Enable Home Assistant API
 api:
@@ -51,9 +65,8 @@ api:
     key: !secret api_encryption_key
 
 ota:
-  password: !secret ota_password_sunsynk
-  platform: esphome
-
+  - platform: esphome
+    encryption:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
@@ -67,6 +80,8 @@ wifi:
   power_save_mode: none
 
 captive_portal:
+
+debug:
 
 # Enable time component to reset energy at midnight
 # https://esphome.io/components/time.html#home-assistant-time-source
@@ -93,29 +108,33 @@ globals:
 script:
   - id: sync_inverter_time
     then:
-      - lambda: |-
-          esphome::modbus_controller::ModbusController *controller = id(inverter);
-          time_t now = ::time(nullptr);
-          struct tm *time_info = ::localtime(&now);
-          int seconds = time_info->tm_sec;
-          int minutes = time_info->tm_min;
-          int hour = time_info->tm_hour;
-          int day = time_info->tm_mday;
-          int month = time_info->tm_mon + 1;
-          int year = time_info->tm_year + 1900;
-          int year1 = year - 2000;
+      - modbus_client.write_multiple_registers:
+          address: 0x01
+          start_address: 22
+          values: !lambda |-
+            time_t now = ::time(nullptr);
+            struct tm *t = ::localtime(&now);
+            if (t->tm_year + 1900 == 1970) {
+              ESP_LOGD("Time Sync", "No valid time yet, skipping");
+              return std::vector<uint16_t>{};
+            }
+            ESP_LOGI("Time Sync", "Synced - %02d:%02d:%02d %02d/%02d/%d",
+                     t->tm_hour, t->tm_min, t->tm_sec, t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+            return std::vector<uint16_t>{
+              (uint16_t) (((t->tm_year + 1900 - 2000) << 8) | (t->tm_mon + 1)),
+              (uint16_t) ((t->tm_mday << 8) | t->tm_hour),
+              (uint16_t) ((t->tm_min << 8) | t->tm_sec)
+            };
+          on_response:
+            then:
+              - logger.log: "RTC write acknowledged"
+          on_error:
+            then:
+              - lambda: 'ESP_LOGW("Time Sync", "RTC write exception 0x%02X", (uint8_t) exception_code);'
+          on_not_sent:
+            then:
+              - logger.log: "RTC write refused - queue full or duplicate pending"
           
-          if (year != 1970) {
-            uint16_t reg22_value = (year1 << 8) | month;
-            uint16_t reg23_value = (day << 8) | hour;
-            uint16_t reg24_value = (minutes << 8) | seconds;
-            std::vector<uint16_t> rtc_data = {reg22_value, reg23_value, reg24_value};
-            esphome::modbus_controller::ModbusCommandItem set_rtc_command =
-                esphome::modbus_controller::ModbusCommandItem::create_write_multiple_command(controller, 22, rtc_data.size(), rtc_data);
-            controller->queue_command(set_rtc_command);
-            ESP_LOGI("Time Sync", "Synced - %02d:%02d:%02d %02d/%02d/%d", hour, minutes, seconds, day, month, year);
-          }
-
   # Adjust polling rate based on overall inverter activity
   - id: adjust_polling_rate
     then:
@@ -127,6 +146,11 @@ script:
           float battery_power = abs(id(inverter_esphome_battery_power).state);  // Absolute value for charge/discharge
           float load_power = id(inverter_esphome_load_power).state;
           float grid_power = abs(id(inverter_esphome_grid_ct_power).state);  // Absolute value for import/export
+
+          // OPT: no data yet (e.g. just after boot) - keep the current interval instead of dropping to standby
+          if (std::isnan(pv_power) || std::isnan(battery_power) || std::isnan(load_power) || std::isnan(grid_power)) {
+            return;
+          }
           
           // Get configurable thresholds and intervals from HA
           float fast_pv = id(config_fast_pv_threshold).state;
@@ -192,15 +216,39 @@ uart:
 modbus:
   id: inverter_modbus
   flow_control_pin: GPIO16
+  turnaround_time: 200ms   # OPT: log showed 600 ms in effect (~0.65 s per range). Raise to 300ms if CRC/timeouts appear
+  send_wait_time: 1000ms   # OPT: max wait for a response (log showed 2000 ms)
  
 modbus_controller:
+  # Primary controller for real-time data (dynamic update interval)
   - id: inverter
     address: 0x01
     modbus_id: inverter_modbus
     setup_priority: -10
     update_interval: "10s"  # Initial startup value - adjusted dynamically by conditional polling
-    command_throttle: "100ms"  # Increased to reduce bus congestion
     offline_skip_updates: 3  # Skip updates if device offline
+
+  # OPT: slow groups. Same inverter address, slower polling (replaces skip_updates, which no longer works)
+  - id: inverter_counters
+    address: 0x01
+    modbus_id: inverter_modbus
+    setup_priority: -10
+    update_interval: ${counters_interval}
+    offline_skip_updates: 3
+    
+  - id: inverter_controls
+    address: 0x01
+    modbus_id: inverter_modbus
+    setup_priority: -10
+    update_interval: ${controls_interval}
+    offline_skip_updates: 3
+
+  - id: inverter_static
+    address: 0x01
+    modbus_id: inverter_modbus
+    setup_priority: -10
+    update_interval: ${static_interval}
+    offline_skip_updates: 3
 
 #Set the interval to sync your inverter time with HA or comment out to disable 
 interval:
@@ -213,7 +261,7 @@ interval:
     then:
       - script.execute: adjust_polling_rate
 
-############################################### BUTTON  ###############################################
+############################################### BUTTON  ##############################################
 button:
   - platform: template
     name: "${friendly_name} Sync Time"
@@ -246,7 +294,7 @@ binary_sensor:
     address: 194
 
   - platform: modbus_controller           # 280 Gen Peak Shaving Status
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Gen Peak Shaving Status"
     id: inverter_esphome_gen_peak_shaving_status
     register_type: holding
@@ -254,7 +302,7 @@ binary_sensor:
     bitmask: 0x10
 
   - platform: modbus_controller           # 280 Grid Peak Shaving Status
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Grid Peak Shaving Status"
     id: inverter_esphome_grid_peak_shaving_status
     register_type: holding
@@ -371,7 +419,7 @@ sensor:
       - multiply: 0.01
 
   - platform: modbus_controller            # 314 Battery Charge Limit Current
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Battery Charge Limit Current"
     id: inverter_esphome_battery_charge_limit_current
     register_type: holding
@@ -383,7 +431,7 @@ sensor:
     value_type: S_WORD
 
   - platform: modbus_controller            # 315 Battery Discharge Limit Current
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Battery Discharge Limit Current"
     id: inverter_esphome_battery_discharge_limit_current
     register_type: holding
@@ -397,7 +445,7 @@ sensor:
 # Battery capacity (if managed by BMS)
 
   - platform: modbus_controller            # 217 Battery Capacity Shutdown
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Capacity Shutdown"
     id: inverter_esphome_battery_capacity_shutdown
     register_type: holding
@@ -408,7 +456,7 @@ sensor:
     value_type: S_WORD
 
   - platform: modbus_controller            # 218 Battery Restart Capacity
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Restart Capacity"
     id: inverter_esphome_battery_restart_capacity
     register_type: holding
@@ -419,7 +467,7 @@ sensor:
     value_type: S_WORD
 
   - platform: modbus_controller            # 219 Battery Low Capacity
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Low Capacity"
     id: inverter_esphome_battery_low_capacity
     register_type: holding
@@ -432,7 +480,7 @@ sensor:
 # Battery voltage (if managed by voltage only)
 
   - platform: modbus_controller            # 220 Battery Shutdown voltage
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Shutdown voltage"
     id: inverter_esphome_battery_shutdown_voltage
     register_type: holding
@@ -445,7 +493,7 @@ sensor:
       - multiply: 0.01
 
   - platform: modbus_controller            # 221 Battery Restart voltage
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Restart voltage"
     id: inverter_esphome_battery_restart_voltage
     register_type: holding
@@ -458,7 +506,7 @@ sensor:
       - multiply: 0.01
 
   - platform: modbus_controller            # 222 Battery Low voltage
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Low voltage"
     id: inverter_esphome_battery_low_voltage
     register_type: holding
@@ -471,7 +519,7 @@ sensor:
       - multiply: 0.01
 
   - platform: modbus_controller            # 201 Battery Equalization voltage
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Equalization voltage"
     id: inverter_esphome_battery_equalisation_voltage
     register_type: holding
@@ -484,7 +532,7 @@ sensor:
       - multiply: 0.01
 
   - platform: modbus_controller            # 202 Battery Absorption voltage
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Absorption voltage"
     id: inverter_esphome_battery_absorbtion_voltage
     register_type: holding
@@ -497,7 +545,7 @@ sensor:
       - multiply: 0.01
 
   - platform: modbus_controller            # 203 Battery Float voltage
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     name: "${friendly_name} Battery Float voltage"
     id: inverter_esphome_battery_float_voltage
     register_type: holding
@@ -935,7 +983,7 @@ sensor:
     accuracy_decimals: 0
     device_class: power
     state_class: measurement
-    update_interval: 5s
+    update_interval: ${fast_interval}ms
     lambda: |-
       return (id(inverter_esphome_inverter_power).state + id(inverter_esphome_grid_power_l1_167).state - id(inverter_esphome_aux_power).state);
  
@@ -946,7 +994,7 @@ sensor:
     accuracy_decimals: 0
     device_class: power
     state_class: measurement
-    update_interval: 5s
+    update_interval: ${fast_interval}ms
     lambda: |-
       return (id(inverter_esphome_inverter_power).state + id(inverter_esphome_grid_power_169).state - id(inverter_esphome_aux_power).state);
 
@@ -957,7 +1005,7 @@ sensor:
     accuracy_decimals: 0
     device_class: power
     state_class: measurement
-    update_interval: 5s
+    update_interval: ${fast_interval}ms
     lambda: |-
       return (id(inverter_esphome_grid_ct_power).state - id(inverter_esphome_grid_power_l1_167).state);
 
@@ -968,7 +1016,7 @@ sensor:
     accuracy_decimals: 0
     device_class: power
     state_class: measurement
-    update_interval: 5s
+    update_interval: ${fast_interval}ms
     lambda: |-
       return (id(inverter_esphome_grid_ct_power).state - id(inverter_esphome_grid_power_169).state);
 
@@ -977,7 +1025,7 @@ sensor:
 ############################################### ENERGY ################################################
 
   - platform: modbus_controller            # 070 Day Battery Charge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Day Battery Charge"
     id: inverter_esphome_day_battery_charge
     register_type: holding
@@ -991,7 +1039,7 @@ sensor:
       - multiply: 0.1
 
   - platform: modbus_controller            # 071 Day Battery Discharge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Day Battery Discharge"
     id: inverter_esphome_day_battery_discharge
     register_type: holding
@@ -1005,7 +1053,7 @@ sensor:
       - multiply: 0.1
 
   - platform: modbus_controller            # 072 Total Battery Charge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Total Battery Charge"
     id: inverter_esphome_total_battery_charge
     register_type: holding
@@ -1019,7 +1067,7 @@ sensor:
      - multiply: 0.1
 
   - platform: modbus_controller            # 074 Total Battery Discharge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Total Battery Discharge"
     id: inverter_esphome_total_battery_discharge
     register_type: holding
@@ -1033,7 +1081,7 @@ sensor:
      - multiply: 0.1
 
   - platform: modbus_controller            # 076 Day Grid Import
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Day Grid Import"
     id: inverter_esphome_day_grid_import
     register_type: holding
@@ -1047,7 +1095,7 @@ sensor:
       - multiply: 0.1
 
   - platform: modbus_controller            # 077 Day Grid Export
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Day Grid Export"
     id: inverter_esphome_day_grid_export
     register_type: holding
@@ -1061,7 +1109,7 @@ sensor:
       - multiply: 0.1
 
   - platform: modbus_controller            # 078 Total Grid Import
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Total Grid Import"
     id: inverter_esphome_total_grid_import
     register_type: holding
@@ -1075,7 +1123,7 @@ sensor:
       - multiply: 0.1
 
   - platform: modbus_controller            # 081 Total Grid Export
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Total Grid Export"
     id: inverter_esphome_total_grid_export
     register_type: holding
@@ -1089,7 +1137,7 @@ sensor:
       - multiply: 0.1
 
   - platform: modbus_controller            # 084 Day Load Energy
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Day Load Energy"
     id: inverter_esphome_day_load_energy
     register_type: holding
@@ -1103,7 +1151,7 @@ sensor:
     value_type: U_WORD
 
   - platform: modbus_controller            # 085 Total Load Energy
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Total Load Energy"
     id: inverter_esphome_total_load_energy
     register_type: holding
@@ -1117,7 +1165,7 @@ sensor:
       - multiply: 0.1
 
   - platform: modbus_controller            # 096 Total PV Energy
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Total PV Energy"
     id: inverter_esphome_total_pv_energy
     register_type: holding
@@ -1131,7 +1179,7 @@ sensor:
     value_type: U_DWORD_R  
 
   - platform: modbus_controller            # 108 Day PV Energy
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Day PV Energy"
     id: inverter_esphome_day_pv_energy
     register_type: holding
@@ -1236,7 +1284,7 @@ sensor:
 ############################################### TEMPERATURE ################################################
 
   - platform: modbus_controller            # 090 DC Transformer Temperature
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} DC Transformer Temperature"
     id: inverter_esphome_dc_transformer_temperature
     register_type: holding
@@ -1251,7 +1299,7 @@ sensor:
       - multiply:  0.1
 
   - platform: modbus_controller            # 091 Radiator Temperature
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Radiator Temperature"
     id: inverter_esphome_radiator_temperature
     register_type: holding
@@ -1268,63 +1316,57 @@ sensor:
 ################################################ READ SETTINGS #############################################
 
   - platform: modbus_controller            # 250 Prog1 Time
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog1 Time"
     id: inverter_esphome_system_mode_time1
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 250
     icon: "mdi:clock"
 
   - platform: modbus_controller            # 251 Prog2 Time
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog2 Time"
     id: inverter_esphome_system_mode_time2
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 251   
     icon: "mdi:clock"
 
   - platform: modbus_controller            # 252 Prog3 Time
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog3 Time"
     id: inverter_esphome_system_mode_time3
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 252
     icon: "mdi:clock"
 
   - platform: modbus_controller            # 253 Prog4 Time
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog4 Time"
     id: inverter_esphome_system_mode_time4
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 253
     icon: "mdi:clock"
 
   - platform: modbus_controller            # 254 Prog5 Time
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog5 Time"
     id: inverter_esphome_system_mode_time5
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 254
     icon: "mdi:clock"
 
   - platform: modbus_controller            # 255 Prog6 Time
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog6 Time"
     id: inverter_esphome_system_mode_time6
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 255
     icon: "mdi:clock"
 
 ################################################ SAVE RAW REGISTERS ############################################
 
-  - platform: modbus_controller            # 280 Grid Peak Shaving raw register value
-    modbus_controller_id: inverter
+  - platform: modbus_controller            # 255 Grid Peak Shaving raw register value
+    modbus_controller_id: inverter_controls
     id: grid_peak_shaving_raw
     register_type: holding
     address: 280
@@ -1332,7 +1374,7 @@ sensor:
     internal: true
     
   - platform: modbus_controller            # 326 Advanced Function raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "Energy Meter # Phases Raw"
     id: energy_meter_phases_raw
     address: 326
@@ -1341,7 +1383,7 @@ sensor:
     internal: true
 
   - platform: modbus_controller            # 274 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: reg_274_raw
     register_type: holding
     address: 274
@@ -1349,7 +1391,7 @@ sensor:
     internal: true
 
   - platform: modbus_controller            # 275 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: reg_275_raw
     register_type: holding
     address: 275
@@ -1357,7 +1399,7 @@ sensor:
     internal: true
 
   - platform: modbus_controller            # 276 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: reg_276_raw
     register_type: holding
     address: 276
@@ -1365,7 +1407,7 @@ sensor:
     internal: true
 
   - platform: modbus_controller            # 277 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: reg_277_raw
     register_type: holding
     address: 277
@@ -1373,7 +1415,7 @@ sensor:
     internal: true
 
   - platform: modbus_controller            # 278 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: reg_278_raw
     register_type: holding
     address: 278
@@ -1381,7 +1423,7 @@ sensor:
     internal: true
 
   - platform: modbus_controller            # 279 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: reg_279_raw
     register_type: holding
     address: 279
@@ -1389,19 +1431,17 @@ sensor:
     internal: true
 
   - platform: modbus_controller            # 16 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     id: reg_16_raw
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 16
     value_type: U_WORD
     internal: true
 
   - platform: modbus_controller            # 17 raw register value
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     id: reg_17_raw
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     address: 17
     value_type: U_WORD
     internal: true
@@ -1411,7 +1451,7 @@ sensor:
 switch:
   - platform: modbus_controller            # 232 Toggle Grid Charge
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Toggle Grid Charge"
     id: inverter_esphome_toggle_grid_charge
     register_type: holding
@@ -1421,7 +1461,7 @@ switch:
 
   - platform: modbus_controller            # 231 Toggle Generator Charge
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Toggle Generator Charge"
     id: inverter_esphome_toggle_generator_charge
     register_type: holding
@@ -1431,7 +1471,7 @@ switch:
 
   - platform: modbus_controller            # 326 Toggle Force Generator
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Toggle Force Generator"
     id: inverter_esphome_toggle_force_generator
     register_type: holding
@@ -1441,7 +1481,7 @@ switch:
     
   - platform: modbus_controller            # 247 Toggle Solar Sell
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Toggle Solar sell"
     id: inverter_esphome_toggle_solar_sell
     register_type: holding
@@ -1451,7 +1491,7 @@ switch:
 
   - platform: modbus_controller            # 248 Toggle System Timer
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Toggle System Timer" 
     id: inverter_esphome_toggle_Time_of_Use
     register_type: holding
@@ -1461,7 +1501,7 @@ switch:
 
   - platform: modbus_controller            # 243 Priority Load
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Toggle Priority Load" 
     id: inverter_esphome_toggle_priority_load
     register_type: holding
@@ -1471,7 +1511,7 @@ switch:
 
   - platform: modbus_controller            # 274 Prog1 Charge
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog1 Grid Charge"
     id: inverter_esphome_toggle_grid_charge_time1
     register_type: holding
@@ -1480,7 +1520,7 @@ switch:
     icon: "mdi:toggle-switch"
 
   - platform: modbus_controller            # 275 Prog2 Charge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     use_write_multiple: true
     name: "${friendly_name} Prog2 Grid Charge"
     id: inverter_esphome_toggle_grid_charge_time2
@@ -1490,7 +1530,7 @@ switch:
     icon: "mdi:toggle-switch"
 
   - platform: modbus_controller            # 276 Prog3 Charge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     use_write_multiple: true
     name: "${friendly_name} Prog3 Grid Charge"
     id: inverter_esphome_toggle_grid_charge_time3
@@ -1500,7 +1540,7 @@ switch:
     icon: "mdi:toggle-switch"
 
   - platform: modbus_controller            # 277 Prog4 Charge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     use_write_multiple: true
     name: "${friendly_name} Prog4 Grid Charge"
     id: inverter_esphome_toggle_grid_charge_time4
@@ -1510,7 +1550,7 @@ switch:
     icon: "mdi:toggle-switch"
 
   - platform: modbus_controller            # Prog5 Charge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     use_write_multiple: true
     name: "${friendly_name} Prog5 Grid Charge"
     id: inverter_esphome_toggle_grid_charge_time5
@@ -1520,7 +1560,7 @@ switch:
     icon: "mdi:toggle-switch"
 
   - platform: modbus_controller            # 279 Prog6 Charge
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     use_write_multiple: true
     name: "${friendly_name} Prog6 Grid Charge"
     id: inverter_esphome_toggle_grid_charge_time6
@@ -1532,7 +1572,7 @@ switch:
 number:
   - platform: modbus_controller            # 268 Prog1 Capacity
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_soc_time1
     name: "${friendly_name} Prog1 Capacity"
     unit_of_measurement: "%"
@@ -1544,7 +1584,7 @@ number:
 
   - platform: modbus_controller            # 269 Prog2 Capacity
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_soc_time2
     name: "${friendly_name} Prog2 Capacity"
     unit_of_measurement: "%"
@@ -1556,7 +1596,7 @@ number:
 
   - platform: modbus_controller            # 270 Prog3 Capacity
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_soc_time3
     name: "${friendly_name} Prog3 Capacity"
     unit_of_measurement: "%"
@@ -1568,7 +1608,7 @@ number:
 
   - platform: modbus_controller            # 271 Prog4 Capacity
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_soc_time4
     name: "${friendly_name} Prog4 Capacity"
     unit_of_measurement: "%"
@@ -1580,7 +1620,7 @@ number:
 
   - platform: modbus_controller            # 272 Prog5 Capacity
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_soc_time5
     name: "${friendly_name} Prog5 Capacity"
     unit_of_measurement: "%"
@@ -1592,7 +1632,7 @@ number:
 
   - platform: modbus_controller            # 273 Prog6 Capacity
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_soc_time6
     name: "${friendly_name} Prog6 Capacity"
     unit_of_measurement: "%"
@@ -1604,7 +1644,7 @@ number:
 
   - platform: modbus_controller            # 256 Prog1 Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_power_time1
     name: "${friendly_name} Prog1 Power"
     unit_of_measurement: "W"
@@ -1616,7 +1656,7 @@ number:
 
   - platform: modbus_controller            # 257 Prog2 Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_power_time2
     name: "${friendly_name} Prog2 Power"
     unit_of_measurement: "W"
@@ -1628,7 +1668,7 @@ number:
 
   - platform: modbus_controller            # 258 Prog3 Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_power_time3
     name: "${friendly_name} Prog3 Power"
     unit_of_measurement: "W"
@@ -1640,7 +1680,7 @@ number:
 
   - platform: modbus_controller            # 259 Prog4 Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_power_time4
     name: "${friendly_name} Prog4 Power"
     unit_of_measurement: "W"
@@ -1652,7 +1692,7 @@ number:
 
   - platform: modbus_controller            # 260 Prog5 Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_power_time5
     name: "${friendly_name} Prog5 Power"
     unit_of_measurement: "W"
@@ -1664,7 +1704,7 @@ number:
 
   - platform: modbus_controller            # 261 Prog6 Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_power_time6
     name: "${friendly_name} Prog6 Power"
     unit_of_measurement: "W"
@@ -1676,7 +1716,7 @@ number:
 
   - platform: modbus_controller            # 262 Prog1 Voltage
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_voltage_time1
     name: "${friendly_name} Prog1 Voltage"
     unit_of_measurement: "V"
@@ -1691,7 +1731,7 @@ number:
 
   - platform: modbus_controller            # 263 Prog2 Voltage
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_voltage_time2
     name: "${friendly_name} Prog2 Voltage"
     unit_of_measurement: "V"
@@ -1706,7 +1746,7 @@ number:
 
   - platform: modbus_controller            # 264 Prog3 Voltage
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_voltage_time3
     name: "${friendly_name} Prog3 Voltage"
     unit_of_measurement: "V"
@@ -1721,7 +1761,7 @@ number:
 
   - platform: modbus_controller            # 265 Prog4 Voltage
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_voltage_time4
     name: "${friendly_name} Prog4 Voltage"
     unit_of_measurement: "V"
@@ -1736,7 +1776,7 @@ number:
 
   - platform: modbus_controller            # 266 Prog5 Voltage
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_voltage_time5
     name: "${friendly_name} Prog5 Voltage"
     unit_of_measurement: "V"
@@ -1751,7 +1791,7 @@ number:
 
   - platform: modbus_controller            # 267 Prog6 Voltage
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_set_voltage_time6
     name: "${friendly_name} Prog6 Voltage"
     unit_of_measurement: "V"
@@ -1766,7 +1806,7 @@ number:
 
   - platform: modbus_controller            # 230 Grid Charge Battery current
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_grid_charge_bat_current
     name: "${friendly_name} Grid Charge Battery current"
     unit_of_measurement: "A"
@@ -1778,7 +1818,7 @@ number:
 
   - platform: modbus_controller            # 210 Battery Max Charge current
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_bat_max_charge_current
     name: "${friendly_name} Battery Max Charge current"
     unit_of_measurement: "A"
@@ -1790,7 +1830,7 @@ number:
 
   - platform: modbus_controller            # 211 Battery Max Discharge current
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_bat_max_discharge_current
     name: "${friendly_name} Battery Max Discharge current"
     unit_of_measurement: "A"
@@ -1802,7 +1842,7 @@ number:
 
   - platform: modbus_controller            # 293 Grid Peak Shaving Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Grid Peak shaving power"
     id: inverter_grid_peak_shaving_power
     address: 293
@@ -1814,7 +1854,7 @@ number:
 
   - platform: modbus_controller            # 245 Max Sell Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Max Sell power"
     id: inverter_max_sell_power
     address: 245
@@ -1826,7 +1866,7 @@ number:
     
   - platform: modbus_controller            # 53 Max Solar Power
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Max Solar power"
     id: inverter_max_solar_power
     address: 53
@@ -1843,7 +1883,7 @@ number:
     id: config_fast_interval
     icon: "mdi:timer-fast"
     optimistic: true
-    min_value: 3000
+    min_value: 5000
     max_value: 15000
     step: 1000
     initial_value: ${fast_interval}
@@ -1974,11 +2014,10 @@ number:
 
 text_sensor:
   - platform: modbus_controller            # 059 Overall State
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_counters
     name: "${friendly_name} Overall State"
     id: inverter_esphome_overall_state
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     raw_encode: HEXBYTES
     address: 59
     lambda: |- 
@@ -1992,119 +2031,122 @@ text_sensor:
         default: return std::string("unknown");
       }
 
-  - platform: template                     # Prog Time 1 Friendly Name
+  - platform: template
     name: "${friendly_name} Time Slot 1"
     id: inverter_esphome_time_slot_1
     icon: "mdi:clock"
     lambda: |-
-        int minutes, hours;
-        if (id(inverter_esphome_system_mode_time1).state) {
-        minutes = static_cast<int>(id(inverter_esphome_system_mode_time1).state) % 100;
-        hours = static_cast<int>(id(inverter_esphome_system_mode_time1).state) / 100;
-        } else {
-          minutes = 0;
-          hours = 0;
+      int hours = 0, minutes = 0;
+      if (id(inverter_esphome_system_mode_time1).state) {
+        int raw = static_cast<int>(id(inverter_esphome_system_mode_time1).state);
+        if (raw >= 0) {
+          hours = (raw / 100) % 24;
+          minutes = raw % 100;
+          if (minutes > 59) minutes = 0;
         }
-        char formatted_time[6];
-        snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
-        return esphome::optional<std::string>(formatted_time);
-
-  - platform: template                     # Prog Time 2 Friendly Name
+      }
+      char formatted_time[16];
+      snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
+      return esphome::optional<std::string>(formatted_time);
+        
+  - platform: template
     name: "${friendly_name} Time Slot 2"
     id: inverter_esphome_time_slot_2
     icon: "mdi:clock"
     lambda: |-
-        int minutes, hours;
-        if (id(inverter_esphome_system_mode_time2).state) {
-        minutes = static_cast<int>(id(inverter_esphome_system_mode_time2).state) % 100;
-        hours = static_cast<int>(id(inverter_esphome_system_mode_time2).state) / 100;
-        } else {
-          minutes = 0;
-          hours = 0;
+      int hours = 0, minutes = 0;
+      if (id(inverter_esphome_system_mode_time2).state) {
+        int raw = static_cast<int>(id(inverter_esphome_system_mode_time2).state);
+        if (raw >= 0) {
+          hours = (raw / 100) % 24;
+          minutes = raw % 100;
+          if (minutes > 59) minutes = 0;
         }
-        char formatted_time[6];
-        snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
-        return esphome::optional<std::string>(formatted_time);
+      }
+      char formatted_time[16];
+      snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
+      return esphome::optional<std::string>(formatted_time);        
 
-  - platform: template                     # Prog Time 3 Friendly Name
+  - platform: template
     name: "${friendly_name} Time Slot 3"
     id: inverter_esphome_time_slot_3
     icon: "mdi:clock"
     lambda: |-
-        int minutes, hours;
-        if (id(inverter_esphome_system_mode_time3).state) {
-        minutes = static_cast<int>(id(inverter_esphome_system_mode_time3).state) % 100;
-        hours = static_cast<int>(id(inverter_esphome_system_mode_time3).state) / 100;
-        } else {
-          minutes = 0;
-          hours = 0;
+      int hours = 0, minutes = 0;
+      if (id(inverter_esphome_system_mode_time3).state) {
+        int raw = static_cast<int>(id(inverter_esphome_system_mode_time3).state);
+        if (raw >= 0) {
+          hours = (raw / 100) % 24;
+          minutes = raw % 100;
+          if (minutes > 59) minutes = 0;
         }
-        char formatted_time[6];
-        snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
-        return esphome::optional<std::string>(formatted_time);
+      }
+      char formatted_time[16];
+      snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
+      return esphome::optional<std::string>(formatted_time);    
 
-  - platform: template                     # Prog Time 4 Friendly Name
+  - platform: template
     name: "${friendly_name} Time Slot 4"
     id: inverter_esphome_time_slot_4
     icon: "mdi:clock"
     lambda: |-
-        int minutes, hours;
-        if (id(inverter_esphome_system_mode_time4).state) {
-        minutes = static_cast<int>(id(inverter_esphome_system_mode_time4).state) % 100;
-        hours = static_cast<int>(id(inverter_esphome_system_mode_time4).state) / 100;
-        } else {
-          minutes = 0;
-          hours = 0;
+      int hours = 0, minutes = 0;
+      if (id(inverter_esphome_system_mode_time4).state) {
+        int raw = static_cast<int>(id(inverter_esphome_system_mode_time4).state);
+        if (raw >= 0) {
+          hours = (raw / 100) % 24;
+          minutes = raw % 100;
+          if (minutes > 59) minutes = 0;
         }
-        char formatted_time[6];
-        snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
-        return esphome::optional<std::string>(formatted_time);
+      }
+      char formatted_time[16];
+      snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
+      return esphome::optional<std::string>(formatted_time);    
 
-  - platform: template                     # Prog Time 5 Friendly Name
+  - platform: template
     name: "${friendly_name} Time Slot 5"
     id: inverter_esphome_time_slot_5
     icon: "mdi:clock"
     lambda: |-
-        int minutes, hours;
-        if (id(inverter_esphome_system_mode_time5).state) {
-        minutes = static_cast<int>(id(inverter_esphome_system_mode_time5).state) % 100;
-        hours = static_cast<int>(id(inverter_esphome_system_mode_time5).state) / 100;
-        } else {
-          minutes = 0;
-          hours = 0;
+      int hours = 0, minutes = 0;
+      if (id(inverter_esphome_system_mode_time5).state) {
+        int raw = static_cast<int>(id(inverter_esphome_system_mode_time5).state);
+        if (raw >= 0) {
+          hours = (raw / 100) % 24;
+          minutes = raw % 100;
+          if (minutes > 59) minutes = 0;
         }
-        char formatted_time[6];
-        snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
-        return esphome::optional<std::string>(formatted_time);
+      }
+      char formatted_time[16];
+      snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
+      return esphome::optional<std::string>(formatted_time);    
 
-  - platform: template                     # Prog Time 6 Friendly Name
+  - platform: template
     name: "${friendly_name} Time Slot 6"
     id: inverter_esphome_time_slot_6
     icon: "mdi:clock"
     lambda: |-
-        int minutes, hours;
-        if (id(inverter_esphome_system_mode_time6).state) {
-        minutes = static_cast<int>(id(inverter_esphome_system_mode_time6).state) % 100;
-        hours = static_cast<int>(id(inverter_esphome_system_mode_time6).state) / 100;
-        } else {
-          minutes = 0;
-          hours = 0;
+      int hours = 0, minutes = 0;
+      if (id(inverter_esphome_system_mode_time6).state) {
+        int raw = static_cast<int>(id(inverter_esphome_system_mode_time6).state);
+        if (raw >= 0) {
+          hours = (raw / 100) % 24;
+          minutes = raw % 100;
+          if (minutes > 59) minutes = 0;
         }
-        char formatted_time[6];
-        snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
-        return esphome::optional<std::string>(formatted_time);
-
+      }
+      char formatted_time[16];
+      snprintf(formatted_time, sizeof(formatted_time), "%02d:%02d", hours, minutes);
+      return esphome::optional<std::string>(formatted_time);    
+ 
   - platform: modbus_controller            # 003-007 Inverter HEX Serial Number
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     id: inverter_esphome_serial
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     raw_encode: HEXBYTES
     address: 003
-    register_count: 5
     response_size: 10
     internal: true
-
 
   - platform: template                     # Inverter ASCII Serial Number
     name: "${friendly_name} Serial"
@@ -2124,19 +2166,17 @@ text_sensor:
       return asciiData;
 
   - platform: modbus_controller            # 013 Inverter MCU Firmware Version
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     id: inverter_esphome_MCU_version_13
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     raw_encode: HEXBYTES
     address: 013
     internal: true
 
   - platform: modbus_controller            # 015 Inverter MCU Firmware Version
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     id: inverter_esphome_MCU_version_15
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     raw_encode: HEXBYTES
     address: 015
     internal: true
@@ -2149,21 +2189,25 @@ text_sensor:
       return id( inverter_esphome_MCU_version_15).state + "-" + id(inverter_esphome_MCU_version_13).state;
 
   - platform: modbus_controller             # 016 Inverter LCD Firmware Version
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_static
     id: inverter_esphome_comm_lcd_firmware_16
     name: "${friendly_name} COMM Version"
     register_type: holding
-    skip_updates: ${settings_skipped_updates}
     raw_encode: HEXBYTES
     icon: "mdi:text"
     address: 016
+
+  # OPT: shows why the board last restarted (power, crash, watchdog, OTA...)
+  - platform: debug
+    reset_reason:
+      name: "${friendly_name} Reset Reason"
 
 ################################################ SELECT SENSORS ################################################
 
 select:
   - platform: modbus_controller            #243 Select Energy Patern
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_select_energy_pattern
     name: "${friendly_name} Energy Pattern"
     address: 243
@@ -2174,7 +2218,7 @@ select:
          
   - platform: modbus_controller            #244 Select Work Mode
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_select_work_mode
     name: "${friendly_name} Work Mode"
     address: 244
@@ -2186,7 +2230,7 @@ select:
 
   - platform: modbus_controller            #235 Select Generator Input
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     id: inverter_esphome_select_generator_input
     name: "${friendly_name} Generator Input"
     address: 235
@@ -2198,7 +2242,7 @@ select:
 
   - platform: modbus_controller            #280 Select Grid Peak Shaving
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Grid Peak Shaving"
     id: inverter_esphome_select_grid_peak_shaving
     address: 280
@@ -2226,7 +2270,7 @@ select:
       
   - platform: modbus_controller
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "Energy Meter # Phases"
     id: energy_meter_phases
     address: 326
@@ -2254,7 +2298,7 @@ select:
 
   - platform: modbus_controller            #274 Select Prog1 Charge Option
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog1 Charge Option"
     id: inverter_esphome_select_system_mode_charge_option_time_1
     address: 274
@@ -2281,7 +2325,7 @@ select:
 
   - platform: modbus_controller            #275  Select Prog2 Charge Option
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog2 Charge Option"
     id: inverter_esphome_select_system_mode_charge_option_time_2
     address: 275
@@ -2308,7 +2352,7 @@ select:
 
   - platform: modbus_controller            #276  Select Prog3 Charge Option
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog3 Charge Option"
     id: inverter_esphome_select_system_mode_charge_option_time_3
     address: 276
@@ -2335,7 +2379,7 @@ select:
 
   - platform: modbus_controller            #277  Select Prog4 Charge Option
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog4 Charge Option"
     id: inverter_esphome_select_system_mode_charge_option_time_4
     address: 277
@@ -2362,7 +2406,7 @@ select:
 
   - platform: modbus_controller            #278  Select Prog5 Charge Option
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog5 Charge Option"
     id: inverter_esphome_select_system_mode_charge_option_time_5
     address: 278
@@ -2389,7 +2433,7 @@ select:
 
   - platform: modbus_controller            #279  Select Prog6 Charge Option
     use_write_multiple: true
-    modbus_controller_id: inverter
+    modbus_controller_id: inverter_controls
     name: "${friendly_name} Prog6 Charge Option"
     id: inverter_esphome_select_system_mode_charge_option_time_6
     address: 279
